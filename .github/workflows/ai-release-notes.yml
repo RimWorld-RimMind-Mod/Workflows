@@ -9,11 +9,11 @@ on:
         type: string
     secrets:
       DEEPSEEK_API_KEY:
-        required: true
+        required: false
       DEEPSEEK_BASE_URL:
-        required: true
+        required: false
       DEEPSEEK_MODEL:
-        required: true
+        required: false
     outputs:
       release-notes-path:
         description: 'Path to the generated release notes markdown file'
@@ -43,9 +43,14 @@ jobs:
 
       - name: Determine Git Range
         id: git-range
+        env:
+          CURRENT_TAG: ${{ inputs.tag-name }}
         run: |
-          CURRENT_TAG="${{ inputs.tag-name }}"
-          PREVIOUS_TAG=$(git describe --tags --abbrev=0 "${CURRENT_TAG}^" 2>/dev/null || echo "")
+          REF="$CURRENT_TAG"
+          if ! git rev-parse --verify "${REF}^{commit}" >/dev/null 2>&1; then
+            REF="HEAD"
+          fi
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 "${REF}^" 2>/dev/null || echo "")
           echo "::group::[Debug] Tag 计算结果"
           echo "当前 Tag: $CURRENT_TAG"
           if [ -z "$PREVIOUS_TAG" ]; then
@@ -55,17 +60,22 @@ jobs:
             echo "对比区间: ${PREVIOUS_TAG}...${CURRENT_TAG}"
           fi
           echo "::endgroup::"
-          echo "current=$CURRENT_TAG" >> $GITHUB_OUTPUT
-          echo "base=$PREVIOUS_TAG" >> $GITHUB_OUTPUT
+          printf 'current=%s\n' "$CURRENT_TAG" >> "$GITHUB_OUTPUT"
+          printf 'base=%s\n' "$PREVIOUS_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Collect Raw Commits
+        env:
+          BASE: ${{ steps.git-range.outputs.base }}
+          HEAD: ${{ steps.git-range.outputs.current }}
         run: |
-          BASE="${{ steps.git-range.outputs.base }}"
-          HEAD="${{ steps.git-range.outputs.current }}"
+          REF="$HEAD"
+          if ! git rev-parse --verify "${REF}^{commit}" >/dev/null 2>&1; then
+            REF="HEAD"
+          fi
           if [ -z "$BASE" ]; then
-            git log --pretty=format:"* %h - %s (%an)" "$HEAD" > /tmp/commits.txt
+            git log --pretty=format:"* %h - %s (%an)" "$REF" > /tmp/commits.txt
           else
-            git log --pretty=format:"* %h - %s (%an)" "${BASE}..${HEAD}" > /tmp/commits.txt
+            git log --pretty=format:"* %h - %s (%an)" "${BASE}..${REF}" > /tmp/commits.txt
           fi
           echo "::group::[Debug] 原始 Commit 列表"
           cat /tmp/commits.txt
@@ -73,28 +83,51 @@ jobs:
 
       - name: Collect PR Data
         uses: actions/github-script@v9
+        env:
+          BASE: ${{ steps.git-range.outputs.base }}
+          HEAD: ${{ steps.git-range.outputs.current }}
         with:
           script: |
-            const base = '${{ steps.git-range.outputs.base }}';
-            const head = '${{ steps.git-range.outputs.current }}';
-            const compareOptions = {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              head: head
-            };
-            if (base) compareOptions.base = base;
-            const { data: compare } = await github.rest.repos.compareCommits(compareOptions);
-            console.log(`::notice::共检测到 ${compare.commits.length} 个 Commits`);
-            const prNumbers = new Set();
-            for (const commit of compare.commits) {
-              const message = commit.commit.message;
-              const mergeMatch = message.match(/Merge pull request #(\d+)/);
-              if (mergeMatch) prNumbers.add(parseInt(mergeMatch[1]));
-              const suffixMatch = message.match(/\(#(\d+)\)$/);
-              if (suffixMatch) prNumbers.add(parseInt(suffixMatch[1]));
-              const fixMatch = message.match(/(?:fixes|closes|resolves) #(\d+)/i);
-              if (fixMatch) prNumbers.add(parseInt(fixMatch[1]));
+            const base = (process.env.BASE || '').trim();
+            const head = (process.env.HEAD || '').trim() || context.sha;
+            let commits = [];
+
+            try {
+              if (base) {
+                const { data: compare } = await github.rest.repos.compareCommits({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  base,
+                  head
+                });
+                commits = compare.commits || [];
+              } else {
+                const { data: list } = await github.rest.repos.listCommits({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  sha: head,
+                  per_page: 100
+                });
+                commits = list || [];
+              }
+            } catch (e) {
+              console.log(`::warning::获取 Commit 列表失败，将仅使用本地 git log: ${e.message}`);
             }
+
+            console.log(`::notice::共检测到 ${commits.length} 个 Commits`);
+            const prNumbers = new Set();
+            for (const commit of commits) {
+              const message = (commit && commit.commit && commit.commit.message) || '';
+              const firstLine = message.split('\n')[0] || '';
+              const mergeMatch = message.match(/Merge pull request #(\d+)/);
+              if (mergeMatch) prNumbers.add(parseInt(mergeMatch[1], 10));
+              const suffixMatch = firstLine.match(/\(#(\d+)\)$/);
+              if (suffixMatch) prNumbers.add(parseInt(suffixMatch[1], 10));
+              for (const fixMatch of message.matchAll(/(?:fixes|closes|resolves)\s+#(\d+)/gi)) {
+                prNumbers.add(parseInt(fixMatch[1], 10));
+              }
+            }
+
             const prDetails = [];
             for (const num of prNumbers) {
               try {
@@ -107,13 +140,14 @@ jobs:
                   number: pr.number,
                   title: pr.title,
                   body: pr.body,
-                  author: pr.user.login,
-                  labels: pr.labels.map(l => l.name)
+                  author: pr.user ? pr.user.login : 'unknown',
+                  labels: (pr.labels || []).map(l => l.name)
                 });
               } catch (e) {
                 console.log(`::warning::获取 PR #${num} 失败: ${e.message}`);
               }
             }
+
             const fs = require('fs');
             fs.writeFileSync('/tmp/prs.json', JSON.stringify(prDetails, null, 2));
 
@@ -123,18 +157,42 @@ jobs:
           python-version: '3.11'
 
       - name: Install Dependencies
-        run: pip install openai
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          if [ -n "$DEEPSEEK_API_KEY" ]; then
+            pip install --quiet openai || echo "::warning::安装 openai 失败，将回退至备用发布说明"
+          else
+            echo "::notice::未配置 DEEPSEEK_API_KEY，跳过 openai 依赖安装并使用备用发布说明"
+          fi
 
       - name: Generate AI Release Notes
         env:
+          TAG_NAME: ${{ steps.git-range.outputs.current }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
           DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL }}
         run: |
           python .shared-workflows/scripts/analyze_release.py \
-            --tag "${{ steps.git-range.outputs.current }}" \
+            --tag "$TAG_NAME" \
             --prs-file /tmp/prs.json \
-            --commits-txt /tmp/commits.txt
+            --commits-txt /tmp/commits.txt || true
+          if [ ! -s /tmp/release_notes.md ]; then
+            echo "::warning::未生成有效 release_notes.md，写入基础回退说明"
+            cat <<EOF > /tmp/release_notes.md
+          ## 发布说明
+
+          ### 变更内容
+          - 发布版本 ${TAG_NAME}
+
+          ---
+
+          ## Release Notes
+
+          ### Changes
+          - Release ${TAG_NAME}
+          EOF
+          fi
 
       - name: Upload Release Notes
         uses: actions/upload-artifact@v7

@@ -7,9 +7,12 @@ RimWorld Mod Release Analyzer
 import argparse
 import json
 import os
-import sys
 import time
-from openai import OpenAI, APIError, APIStatusError, AuthenticationError
+
+
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+
 
 def build_prompt(tag_name: str, prs: list, commits: str) -> str:
     prs_text = []
@@ -64,35 +67,41 @@ PR #{pr.get('number', 'N/A')}:
 """
     return prompt.strip()
 
-def call_deepseek(prompt: str) -> tuple:
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        raise AuthenticationError("DEEPSEEK_API_KEY 环境变量未设置")
 
-    base_url = os.environ.get("DEEPSEEK_BASE_URL")
-    model = os.environ.get("DEEPSEEK_MODEL")
-    if not base_url:
-        raise ValueError("DEEPSEEK_BASE_URL 环境变量未设置")
-    if not model:
-        raise ValueError("DEEPSEEK_MODEL 环境变量未设置")
+def call_deepseek(prompt: str) -> str:
+    api_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError("DEEPSEEK_API_KEY 环境变量未设置")
+
+    base_url = (os.environ.get("DEEPSEEK_BASE_URL") or "").strip() or DEFAULT_DEEPSEEK_BASE_URL
+    model = (os.environ.get("DEEPSEEK_MODEL") or "").strip() or DEFAULT_DEEPSEEK_MODEL
+
+    from openai import APIError, APIStatusError, AuthenticationError, OpenAI
+
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=60)
 
     max_retries = 3
     for attempt in range(max_retries):
         try:
-            print(f"::debug::正在调用 AI 生成说明 (尝试 {attempt + 1}/{max_retries})...")
+            print(f"::debug::正在调用 AI 生成说明 (尝试 {attempt + 1}/{max_retries}, model={model})...")
             response = client.chat.completions.create(
                 model=model,
                 messages=[
-                    {"role": "system", "content": "你是资深的开源项目维护者，负责编写清晰易读的 Release Notes。请直接输出 Markdown 格式的发布说明，不要包含任何代码块标记。"},
-                    {"role": "user", "content": prompt}
+                    {
+                        "role": "system",
+                        "content": "你是资深的开源项目维护者，负责编写清晰易读的 Release Notes。请直接输出 Markdown 格式的发布说明，不要包含任何代码块标记。",
+                    },
+                    {"role": "user", "content": prompt},
                 ],
                 temperature=0.3,
                 max_tokens=4096,
             )
-            return response.choices[0].message.content.strip()
+            content = (response.choices[0].message.content or "").strip()
+            if not content:
+                raise ValueError("AI 返回了空内容")
+            return content
         except AuthenticationError as e:
-            print(f"::error::API 认证失败: {e}")
+            print(f"::warning::API 认证失败: {e}")
             raise
         except (APIError, APIStatusError) as e:
             print(f"::warning::API 错误: {e}")
@@ -101,29 +110,80 @@ def call_deepseek(prompt: str) -> tuple:
             else:
                 raise
         except Exception as e:
-            print(f"::warning::未知错误: {e}")
+            print(f"::warning::AI 调用异常: {e}")
             raise
 
-def generate_fallback_notes(prs: list, commits: str) -> tuple:
-    lines = [f"- {pr.get('title', '无标题')}" for pr in prs]
-    if not lines:
-        lines = ["- 常规代码更新与维护"]
 
-    notes_zh = "### 变更内容\n" + "\n".join(lines)
-    notes_en = "### Changes\n" + "\n".join(lines)
+def generate_fallback_notes(prs: list, commits: str) -> tuple[str, str]:
+    pr_lines = []
+    for pr in prs:
+        number = pr.get("number")
+        title = (pr.get("title") or "").strip() or "Untitled"
+        author = (pr.get("author") or "").strip()
+        suffix = f" (#{number})" if number is not None else ""
+        if author:
+            suffix += f" by @{author}"
+        pr_lines.append(f"- {title}{suffix}")
+
+    if pr_lines:
+        lines_zh = pr_lines
+        lines_en = pr_lines
+    else:
+        commit_lines = [
+            line.strip()
+            for line in (commits or "").splitlines()
+            if line.strip()
+        ]
+        if commit_lines:
+            normalized = [
+                line if line.startswith(("- ", "* ")) else f"- {line}"
+                for line in commit_lines[:50]
+            ]
+            lines_zh = normalized
+            lines_en = normalized
+        else:
+            lines_zh = ["- 常规代码更新与维护"]
+            lines_en = ["- Routine updates and maintenance"]
+
+    notes_zh = "### 变更内容\n" + "\n".join(lines_zh)
+    notes_en = "### Changes\n" + "\n".join(lines_en)
     return notes_zh, notes_en
 
-def main():
+
+def format_fallback_markdown(notes_zh: str, notes_en: str) -> str:
+    return f"""## 发布说明
+
+{notes_zh}
+
+---
+
+## Release Notes
+
+{notes_en}
+"""
+
+
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True, help="当前版本 Tag")
     parser.add_argument("--prs-file", required=True, help="PR JSON 数据路径")
     parser.add_argument("--commits-txt", required=True, help="Commit TXT 数据路径")
+    parser.add_argument(
+        "--output",
+        default="/tmp/release_notes.md",
+        help="输出的 Release Notes Markdown 路径",
+    )
     args = parser.parse_args()
 
-    with open(args.prs_file, "r", encoding="utf-8") as f:
-        prs = json.load(f)
-    with open(args.commits_txt, "r", encoding="utf-8") as f:
-        commits_content = f.read()
+    prs: list = []
+    if os.path.isfile(args.prs_file):
+        with open(args.prs_file, "r", encoding="utf-8") as f:
+            prs = json.load(f) or []
+
+    commits_content = ""
+    if os.path.isfile(args.commits_txt):
+        with open(args.commits_txt, "r", encoding="utf-8") as f:
+            commits_content = f.read()
 
     print("::group::[Debug] AI 输入数据核查")
     print(f"目标 Tag: {args.tag}")
@@ -131,44 +191,32 @@ def main():
     print(f"Commit 字符总数: {len(commits_content)}")
     print("::endgroup::")
 
+    api_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+
     if not prs and not commits_content.strip():
         print("::warning::没有发现任何 PR 或 Commit，生成默认说明。")
         notes_zh, notes_en = generate_fallback_notes(prs, commits_content)
-        combined_notes = f"""## 发布说明
-
-{notes_zh}
-
----
-
-## Release Notes
-
-{notes_en}
-"""
+        combined_notes = format_fallback_markdown(notes_zh, notes_en)
+    elif not api_key:
+        print("::warning::DEEPSEEK_API_KEY 未配置，跳过 AI 调用并生成备用发布说明。")
+        notes_zh, notes_en = generate_fallback_notes(prs, commits_content)
+        combined_notes = format_fallback_markdown(notes_zh, notes_en)
     else:
         prompt = build_prompt(args.tag, prs, commits_content)
         try:
-            notes_content = call_deepseek(prompt)
-            combined_notes = notes_content
+            combined_notes = call_deepseek(prompt)
         except Exception as e:
-            print(f"::error::AI 调用最终失败，使用备用方案生成。错误: {e}")
+            print(f"::warning::AI 调用最终失败，使用备用方案生成。错误: {e}")
             notes_zh, notes_en = generate_fallback_notes(prs, commits_content)
-            combined_notes = f"""## 发布说明
-
-{notes_zh}
-
----
-
-## Release Notes
-
-{notes_en}
-"""
+            combined_notes = format_fallback_markdown(notes_zh, notes_en)
 
     print("::group::[Debug] 生成的最终 Release Note 预览")
     print(combined_notes)
     print("::endgroup::")
 
-    with open("/tmp/release_notes.md", "w", encoding="utf-8") as f:
+    with open(args.output, "w", encoding="utf-8") as f:
         f.write(combined_notes)
+
 
 if __name__ == "__main__":
     main()

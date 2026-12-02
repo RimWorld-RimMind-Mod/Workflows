@@ -39,8 +39,10 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Normalize Workspace Directory Alias
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
-          MOD_SHORT=$(echo "${{ github.event.repository.name }}" | sed 's/^RimWorld-RimMind-Mod-/RimMind-/')
+          MOD_SHORT=$(printf '%s\n' "$REPO_NAME" | sed 's/^RimWorld-RimMind-Mod-/RimMind-/')
           if [ ! -e "../$MOD_SHORT" ]; then
             ln -s "$GITHUB_WORKSPACE" "../$MOD_SHORT"
           fi
@@ -51,8 +53,9 @@ jobs:
           dotnet-version: ${{ inputs.dotnet-version }}
 
       - name: Build Mod Assemblies (1.6 & 1.7)
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
-          REPO_NAME="${{ github.event.repository.name }}"
           IS_CORE=false
           if [ "$REPO_NAME" = "RimWorld-RimMind-Mod-Core" ] || [ "$REPO_NAME" = "RimMind-Core" ]; then
             IS_CORE=true
@@ -84,20 +87,27 @@ jobs:
 
       - name: Package Mod
         id: package
+        env:
+          TAG: ${{ inputs.tag-name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          EXCLUDE_PATTERNS: ${{ inputs.exclude-patterns }}
         run: |
-          TAG="${{ inputs.tag-name }}"
-          REPO_NAME="${{ github.event.repository.name }}"
+          IS_CORE=false
+          if [ "$REPO_NAME" = "RimWorld-RimMind-Mod-Core" ] || [ "$REPO_NAME" = "RimMind-Core" ]; then
+            IS_CORE=true
+          fi
+
           if [ -f "About/About.xml" ]; then
             MOD_NAME=$(grep -oP '(?<=<name>)[^<]+' About/About.xml | head -1)
-            MOD_SAFE=$(echo "$MOD_NAME" | sed 's/[^a-zA-Z0-9 ]//g' | sed 's/ /-/g' | sed 's/-\+/-/g')
+            MOD_SAFE=$(printf '%s\n' "$MOD_NAME" | sed 's/[^a-zA-Z0-9 ]//g' | sed 's/ /-/g' | sed 's/-\+/-/g' | sed 's/^-//;s/-$//')
           else
             MOD_SAFE="$REPO_NAME"
           fi
           [ -z "$MOD_SAFE" ] && MOD_SAFE="mod"
-          echo "mod_safe=$MOD_SAFE" >> $GITHUB_OUTPUT
+          printf 'mod_safe=%s\n' "$MOD_SAFE" >> "$GITHUB_OUTPUT"
 
           EXTRA_EXCLUDES=()
-          if [ "$REPO_NAME" != "RimWorld-RimMind-Mod-Core" ] && [ "$REPO_NAME" != "RimMind-Core" ]; then
+          if [ "$IS_CORE" = false ]; then
             EXTRA_EXCLUDES+=(
               --exclude='0_RimMindDomain.*'
               --exclude='1_RimMindApplication.*'
@@ -105,16 +115,19 @@ jobs:
               --exclude='Newtonsoft.Json.*'
             )
           fi
-          if [ -n "${{ inputs.exclude-patterns }}" ]; then
-            for pattern in ${{ inputs.exclude-patterns }}; do
+          if [ -n "$EXCLUDE_PATTERNS" ]; then
+            set -f
+            for pattern in $EXCLUDE_PATTERNS; do
               EXTRA_EXCLUDES+=(--exclude="$pattern")
             done
+            set +f
           fi
 
-          mkdir -p "/tmp/${MOD_SAFE}"
+          STAGE_DIR="/tmp/${MOD_SAFE}"
+          mkdir -p "$STAGE_DIR"
           rsync -av --delete \
-            --exclude='.git/' \
-            --exclude='.github/' \
+            --exclude='.git*' \
+            --exclude='.agents/' \
             --exclude='.claude/' \
             --exclude='.trae/' \
             --exclude='.shared-workflows/' \
@@ -130,23 +143,44 @@ jobs:
             --exclude='*.csproj' \
             --exclude='*.sln' \
             --exclude='*.user' \
-            --exclude='.gitignore' \
-            --exclude='.git' \
-            --exclude='.gitattributes' \
             --exclude='.coderabbit.yaml' \
             --exclude='.pre-commit-config.yaml' \
             --exclude='AGENTS.md' \
             --exclude='CLAUDE.md' \
-            --exclude='Directory.Build.props' \
-            --exclude='Directory.Build.targets' \
+            --exclude='Directory.Build.*' \
             --exclude='INTRODUCTION.txt' \
             --exclude='*.deps.json' \
             --exclude='*.pdb' \
             --exclude='*.md' \
             "${EXTRA_EXCLUDES[@]}" \
-            "./" "/tmp/${MOD_SAFE}/"
+            "./" "${STAGE_DIR}/"
+
+          # Sanity-check packaged assemblies before creating zip
+          if find "$STAGE_DIR" -type f \( -name '*.pdb' -o -name '*.deps.json' \) | grep -q .; then
+            echo "::error::Unexpected debug/deps artifacts found in staged package"
+            find "$STAGE_DIR" -type f \( -name '*.pdb' -o -name '*.deps.json' \)
+            exit 1
+          fi
+
+          if [ "$IS_CORE" = true ]; then
+            for ver in 1.6 1.7; do
+              for dll in 0_RimMindDomain.dll 1_RimMindApplication.dll 2_RimMindCore.dll Newtonsoft.Json.dll; do
+                if [ ! -f "${STAGE_DIR}/${ver}/Assemblies/${dll}" ]; then
+                  echo "::error::Missing required Core assembly: ${ver}/Assemblies/${dll}"
+                  exit 1
+                fi
+              done
+            done
+          else
+            if find "$STAGE_DIR" -type f \( -name '0_RimMindDomain.*' -o -name '1_RimMindApplication.*' -o -name '2_RimMindCore.*' -o -name 'Newtonsoft.Json.*' \) | grep -q .; then
+              echo "::error::Forbidden Core/shared DLLs leaked into non-Core package"
+              find "$STAGE_DIR" -type f \( -name '0_RimMindDomain.*' -o -name '1_RimMindApplication.*' -o -name '2_RimMindCore.*' -o -name 'Newtonsoft.Json.*' \)
+              exit 1
+            fi
+          fi
 
           cd /tmp
+          rm -f "${MOD_SAFE}-${TAG}.zip"
           zip -r "${MOD_SAFE}-${TAG}.zip" "${MOD_SAFE}/"
           echo "::notice::打包完成: ${MOD_SAFE}-${TAG}.zip"
 

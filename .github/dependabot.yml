@@ -4,7 +4,7 @@ updates:
     directory: "/"
     schedule:
       interval: "cron"
-      cronjob: "0 2 1 * *"
+      cronjob: "0 4 1 * *"
       timezone: "Asia/Shanghai"
     cooldown:
       default-days: 7
